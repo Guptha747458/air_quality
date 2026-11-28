@@ -2,6 +2,7 @@ import { sanitizeLocation, sanitizeProfile, sanitizeQuestion } from './sanitize.
 import { SAFETY_RULES } from './config.js';
 import { applySafetyToPlan, validatePlanOutput } from './safety.js';
 import { buildRecommendation } from './xai.js';
+import { getCommuteFactor, getFuelFactor } from './factors.js';
 
 export function geminiEnabled(config) {
   return typeof config?.apiKey === 'string' && config.apiKey.trim().length > 0;
@@ -45,142 +46,177 @@ export function sanitizePlannerInput(rawLocation, rawProfile) {
   return { location, profile };
 }
 
+// ─── Role classification (extracted helper) ───────────────────────
+
+function classifyRole(member) {
+  if (member.label.startsWith('Child'))  return 'child';
+  if (member.label.startsWith('Elder'))  return 'elder';
+  if (member.label.includes('respiratory')) return 'respiratory';
+  return 'adult';
+}
+
+// ─── Advice tables (data-driven, easy to extend / translate) ──────
+
+const INDOOR_ADVICE = Object.freeze({
+  child: {
+    blocked: {
+      morning:   'Plan morning indoor learning and creative play; keep windows shut during morning pollution.',
+      afternoon: 'Quiet indoor rest, crafts, or reading; stay away from open windows during peak outdoor haze.',
+      evening:   'Indoor family evening activities; keep bedroom air clean and filtered before sleeping.',
+    },
+    open: {
+      morning:   'Morning indoor activities with brief ventilation only during low-AQI window.',
+      afternoon: 'Indoor playtime away from direct sunlight and outdoor dust.',
+      evening:   'Wind down with quiet indoor games in a filtered room.',
+    },
+  },
+  elder: {
+    blocked: {
+      morning:   'Stay in the cleanest interior room; do light indoor stretching and hydrate well.',
+      afternoon: 'Midday rest in a cool, filtered room; avoid physical exertion.',
+      evening:   'Early dinner and relaxation in a purified sleeping area.',
+    },
+    open: {
+      morning:   'Gentle morning mobility exercises indoors with light ventilation if clean.',
+      afternoon: 'Rest or quiet reading indoors away from afternoon dust.',
+      evening:   'Gentle indoor winding down and early rest.',
+    },
+  },
+  respiratory: {
+    blocked: {
+      morning:   'Stay indoors in the cleanest room; avoid incense, smoke, or cold dry drafts.',
+      afternoon: 'Keep inhaler accessible; remain in an air-purified room and avoid physical strain.',
+      evening:   'Ensure nighttime air purifier is on low noise mode in sleeping area.',
+    },
+    open: {
+      morning:   'Gentle indoor movement; use a purifier if available during morning haze.',
+      afternoon: 'Indoor work or study in a well-filtered environment.',
+      evening:   'Relaxation indoors; keep bedroom sealed against night pollution.',
+    },
+  },
+  adult: {
+    blocked: {
+      morning:   'Indoor morning routine; avoid ventilating during peak traffic and commute hours.',
+      afternoon: 'Midday indoor work; keep windows closed and run air filtration if available.',
+      evening:   'Seal windows before evening temperature inversion; prepare a clean indoor rest space.',
+    },
+    open: {
+      morning:   'Ventilate briefly during the morning low-AQI window; run purifier afterward.',
+      afternoon: 'Standard indoor activities; keep blinds drawn to reduce cooling load.',
+      evening:   'Normal indoor evening activities; ensure windows are secured before night.',
+    },
+  },
+});
+
+const OUTDOOR_ADVICE = Object.freeze({
+  child: {
+    morning:   'Morning outdoor play in a clean park or courtyard away from main roads.',
+    afternoon: 'Short shaded outdoor games; avoid running during peak sun and dust.',
+    evening:   'Light playground play before sunset; return indoors before evening pollution rises.',
+  },
+  elder: {
+    morning:   'Gentle morning walk in a green space before traffic builds up.',
+    afternoon: 'Brief shaded stroll; sit and rest frequently.',
+    evening:   'Gentle evening garden walk before nightfall.',
+  },
+  respiratory: {
+    morning:   'Short, light morning walk; stop immediately if chest tightness or coughing occurs.',
+    afternoon: 'Limited outdoor errands only; wear a mask if near traffic.',
+    evening:   'Brief evening outdoor step; return indoors before temperatures drop.',
+  },
+  adult: {
+    morning:   'Morning jog or outdoor exercise during low-traffic hours.',
+    afternoon: 'Low-intensity outdoor activity; stay hydrated in shaded areas.',
+    evening:   'Evening stroll or cycling before evening road traffic peak.',
+  },
+});
+
+const COMMUTE_ADVICE = Object.freeze({
+  child:          'Travel via enclosed school transit or carpool; keep bus windows closed during highway traffic.',
+  elder:          'Minimize transit errands; schedule unavoidable trips during midday low-traffic hours.',
+  outdoor_worker: 'Wear a fitted N95 mask during travel and outdoor shifts; schedule shaded indoor recovery breaks.',
+  car:            'Switch AC to cabin air recirculation mode; avoid prolonged idling in traffic.',
+  walk_clean:     'Walking or cycling is acceptable along tree-lined streets away from main roads.',
+  walk_dirty:     'Air quality is poor; switch to public bus or rail instead of walking/cycling.',
+  two_wheeler:    'Wear a certified anti-particulate mask and keep helmet visor closed on congested roads.',
+  work_from_home: 'Zero commute exposure today; keep home workspace well-sealed and air-filtered.',
+  default:        'Use public transit (bus/train); board promptly to avoid breathing platform exhaust.',
+});
+
+const PERIOD_HOURS = Object.freeze({ morning: 8, afternoon: 14, evening: 19 });
+const FORECAST_INDICES = Object.freeze({ morning: 6, afternoon: 13, evening: 19 });
+
+// ─── Refactored periodPlan ────────────────────────────────────────
+
+/**
+ * @param {{ label: string, vulnerable?: boolean }} member
+ * @param {{ aqi?: number|null, pm25?: number, windSpeed?: number, forecast?: Array }} airQuality
+ * @param {{ commuteMode: string, cookingFuel: string, heatingSource: string, outdoorWork: boolean }} profile
+ * @param {'morning'|'afternoon'|'evening'} period
+ */
 function periodPlan(member, airQuality, profile, period = 'morning') {
-  const thresholds = SAFETY_RULES;
-  const forecastIndex = period === 'morning' ? 6 : period === 'afternoon' ? 13 : 19;
-  const forecastPoint = Array.isArray(airQuality?.forecast) ? airQuality.forecast[forecastIndex] : null;
+  const role = classifyRole(member);
+  const vulnerable = member?.vulnerable ?? false;
+  const hour = PERIOD_HOURS[period];
+
+  // Resolve AQI from forecast or current
+  const forecastPoint = Array.isArray(airQuality?.forecast)
+    ? airQuality.forecast[FORECAST_INDICES[period]]
+    : null;
   const aqi = forecastPoint?.aqi != null
     ? Number(forecastPoint.aqi)
     : (airQuality?.aqi === null || airQuality?.aqi === undefined ? null : Number(airQuality.aqi));
-  const vulnerable = member?.vulnerable ?? false;
-  const blockedOutdoor = aqi === null || aqi > thresholds.outdoorBlockAqi || (vulnerable && aqi > thresholds.vulnerableOutdoorBlockAqi);
-  const hour = period === 'morning' ? 8 : period === 'afternoon' ? 14 : 19;
+
+  // Safety decisions
+  const blockedOutdoor = aqi === null
+    || aqi > SAFETY_RULES.outdoorBlockAqi
+    || (vulnerable && aqi > SAFETY_RULES.vulnerableOutdoorBlockAqi);
   const safeOutdoor = !blockedOutdoor && aqi <= 100;
+  const outdoor = safeOutdoor;
   const outdoorExertion = safeOutdoor ? 'light' : 'none';
-  const outdoor = safeOutdoor ? true : false;
   const durationMinutes = outdoor ? 30 : 0;
 
-  let commuteSuggestion;
-  if (member.label.startsWith('Child')) {
-    commuteSuggestion = 'Travel via enclosed school transit or carpool; keep bus windows closed during highway traffic.';
-  } else if (member.label.startsWith('Elder')) {
-    commuteSuggestion = 'Minimize transit errands; schedule unavoidable trips during midday low-traffic hours.';
-  } else if (profile.outdoorWork) {
-    commuteSuggestion = 'Wear a fitted N95 mask during travel and outdoor shifts; schedule shaded indoor recovery breaks.';
-  } else if (profile.commuteMode === 'car') {
-    commuteSuggestion = 'Switch AC to cabin air recirculation mode; avoid prolonged idling in traffic.';
-  } else if (profile.commuteMode === 'walk' || profile.commuteMode === 'cycle') {
-    commuteSuggestion = aqi > 100 ? 'Air quality is poor; switch to public bus or rail instead of walking/cycling.' : 'Walking or cycling is acceptable along tree-lined streets away from main roads.';
-  } else if (profile.commuteMode === 'two_wheeler') {
-    commuteSuggestion = 'Wear a certified anti-particulate mask and keep helmet visor closed on congested roads.';
-  } else if (profile.commuteMode === 'work_from_home') {
-    commuteSuggestion = 'Zero commute exposure today; keep home workspace well-sealed and air-filtered.';
-  } else {
-    commuteSuggestion = 'Use public transit (bus/train); board promptly to avoid breathing platform exhaust.';
-  }
+  // Look up advice from tables
+  const indoorActivity = INDOOR_ADVICE[role][blockedOutdoor ? 'blocked' : 'open'][period];
+  const activity = outdoor ? OUTDOOR_ADVICE[role][period] : indoorActivity;
 
-  let indoorActivity;
-  if (member.label.startsWith('Child')) {
-    indoorActivity = blockedOutdoor
-      ? (period === 'morning'
-          ? 'Plan morning indoor learning and creative play; keep windows shut during morning pollution.'
-          : period === 'afternoon'
-            ? 'Quiet indoor rest, crafts, or reading; stay away from open windows during peak outdoor haze.'
-            : 'Indoor family evening activities; keep bedroom air clean and filtered before sleeping.')
-      : (period === 'morning'
-          ? 'Morning indoor activities with brief ventilation only during low-AQI window.'
-          : period === 'afternoon'
-            ? 'Indoor playtime away from direct sunlight and outdoor dust.'
-            : 'Wind down with quiet indoor games in a filtered room.');
-  } else if (member.label.startsWith('Elder')) {
-    indoorActivity = blockedOutdoor
-      ? (period === 'morning'
-          ? 'Stay in the cleanest interior room; do light indoor stretching and hydrate well.'
-          : period === 'afternoon'
-            ? 'Midday rest in a cool, filtered room; avoid physical exertion.'
-            : 'Early dinner and relaxation in a purified sleeping area.')
-      : (period === 'morning'
-          ? 'Gentle morning mobility exercises indoors with light ventilation if clean.'
-          : period === 'afternoon'
-            ? 'Rest or quiet reading indoors away from afternoon dust.'
-            : 'Gentle indoor winding down and early rest.');
-  } else if (member.label.includes('respiratory')) {
-    indoorActivity = blockedOutdoor
-      ? (period === 'morning'
-          ? 'Stay indoors in the cleanest room; avoid incense, smoke, or cold dry drafts.'
-          : period === 'afternoon'
-            ? 'Keep inhaler accessible; remain in an air-purified room and avoid physical strain.'
-            : 'Ensure nighttime air purifier is on low noise mode in sleeping area.')
-      : (period === 'morning'
-          ? 'Gentle indoor movement; use a purifier if available during morning haze.'
-          : period === 'afternoon'
-            ? 'Indoor work or study in a well-filtered environment.'
-            : 'Relaxation indoors; keep bedroom sealed against night pollution.');
-  } else {
-    indoorActivity = blockedOutdoor
-      ? (period === 'morning'
-          ? 'Indoor morning routine; avoid ventilating during peak traffic and commute hours.'
-          : period === 'afternoon'
-            ? 'Midday indoor work; keep windows closed and run air filtration if available.'
-            : 'Seal windows before evening temperature inversion; prepare a clean indoor rest space.')
-      : (period === 'morning'
-          ? 'Ventilate briefly during the morning low-AQI window; run purifier afterward.'
-          : period === 'afternoon'
-            ? 'Standard indoor activities; keep blinds drawn to reduce cooling load.'
-            : 'Normal indoor evening activities; ensure windows are secured before night.');
-  }
+  // Commute advice (role-aware, then mode-aware)
+  let commuteSuggestion;
+  if (role === 'child') commuteSuggestion = COMMUTE_ADVICE.child;
+  else if (role === 'elder') commuteSuggestion = COMMUTE_ADVICE.elder;
+  else if (profile.outdoorWork) commuteSuggestion = COMMUTE_ADVICE.outdoor_worker;
+  else if (profile.commuteMode === 'car') commuteSuggestion = COMMUTE_ADVICE.car;
+  else if (profile.commuteMode === 'walk' || profile.commuteMode === 'cycle')
+    commuteSuggestion = aqi > 100 ? COMMUTE_ADVICE.walk_dirty : COMMUTE_ADVICE.walk_clean;
+  else if (profile.commuteMode === 'two_wheeler') commuteSuggestion = COMMUTE_ADVICE.two_wheeler;
+  else if (profile.commuteMode === 'work_from_home') commuteSuggestion = COMMUTE_ADVICE.work_from_home;
+  else commuteSuggestion = COMMUTE_ADVICE.default;
+
+  // Reason & XAI
   const reason = aqi === null
     ? 'Live air quality reading is unavailable; outdoor activity is paused as a sensible health precaution.'
     : `Tailored for current conditions (AQI ${aqi})${vulnerable ? ' with enhanced safeguards for sensitive airways.' : '.'}`;
+
   const xai = buildRecommendation({
     aqi,
     pm25: Number(airQuality?.pm25 ?? 0),
     hour,
     windSpeed: Number(airQuality?.windSpeed ?? 5),
     vulnerable,
-    commuteFactor: profile.commuteMode === 'work_from_home' ? 0 : profile.commuteMode === 'walk' || profile.commuteMode === 'cycle' ? 0.7 : 0.5,
-    cookingFactor: ['wood', 'charcoal', 'biomass', 'kerosene'].includes(profile.cookingFuel) ? 0.9 : 0.3,
-    heatingFactor: ['wood', 'charcoal', 'biomass', 'kerosene'].includes(profile.heatingSource) ? 0.9 : 0.3,
+    commuteFactor: getCommuteFactor(profile.commuteMode),
+    cookingFactor: getFuelFactor(profile.cookingFuel),
+    heatingFactor: getFuelFactor(profile.heatingSource),
     outdoorWork: profile.outdoorWork,
   });
+
   const impact = outdoor
     ? 'Outdoor activity can increase exposure to traffic particles; choose a low-traffic route and limit exertion.'
     : 'An indoor alternative reduces time in polluted outdoor air; avoid indoor smoke and use filtration if available.';
+
   return {
-    activity: outdoor
-      ? (period === 'morning'
-          ? (member.label.startsWith('Child')
-            ? 'Morning outdoor play in a clean park or courtyard away from main roads.'
-            : member.label.startsWith('Elder')
-              ? 'Gentle morning walk in a green space before traffic builds up.'
-              : member.label.includes('respiratory')
-                ? 'Short, light morning walk; stop immediately if chest tightness or coughing occurs.'
-                : 'Morning jog or outdoor exercise during low-traffic hours.')
-          : period === 'afternoon'
-            ? (member.label.startsWith('Child')
-              ? 'Short shaded outdoor games; avoid running during peak sun and dust.'
-              : member.label.startsWith('Elder')
-                ? 'Brief shaded stroll; sit and rest frequently.'
-                : member.label.includes('respiratory')
-                  ? 'Limited outdoor errands only; wear a mask if near traffic.'
-                  : 'Low-intensity outdoor activity; stay hydrated in shaded areas.')
-            : (member.label.startsWith('Child')
-              ? 'Light playground play before sunset; return indoors before evening pollution rises.'
-              : member.label.startsWith('Elder')
-                ? 'Gentle evening garden walk before nightfall.'
-                : member.label.includes('respiratory')
-                  ? 'Brief evening outdoor step; return indoors before temperatures drop.'
-                  : 'Evening stroll or cycling before evening road traffic peak.'))
-      : indoorActivity,
-    outdoor,
-    exertion: outdoorExertion,
-    durationMinutes,
-    reason,
-    indoorAlternative: indoorActivity,
-    commute: commuteSuggestion,
-    source: 'surrogate',
-    xai,
-    impact,
+    activity, outdoor, exertion: outdoorExertion, durationMinutes,
+    reason, indoorAlternative: indoorActivity, commute: commuteSuggestion,
+    source: 'surrogate', xai, impact,
   };
 }
 

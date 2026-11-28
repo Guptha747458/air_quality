@@ -1,3 +1,9 @@
+import { TtlCache } from './cache.js';
+
+// 5-min TTL caches for geocoding and air quality responses
+const geoCache = new TtlCache(5 * 60 * 1000, 100);
+const aqCache  = new TtlCache(5 * 60 * 1000, 100);
+
 export const FALLBACK_CITIES = [
   { name: 'Delhi', lat: 28.6139, lon: 77.2090 },
   { name: 'Mumbai', lat: 19.0760, lon: 72.8777 },
@@ -136,15 +142,34 @@ function estimateAQI(pm25, pm10) {
 }
 
 export async function fetchAirQualityByCity(city, options = {}) {
+  const useCache = !options.fetchImpl; // Skip cache when using mock fetch (tests)
   const geocodeUrl = options.geocodeUrl || 'https://geocoding-api.open-meteo.com/v1/search';
   const airQualityUrl = options.airQualityUrl || 'https://air-quality-api.open-meteo.com/v1/air-quality';
   const fetchImpl = options.fetchImpl || fetch;
   const lang = options.language || 'en';
-  const location = await geocodeLocation(city, {
-    geocodeUrl,
-    fetchImpl,
-    language: lang,
-  });
+  const normalizedCity = city.trim().toLowerCase();
+  const cacheKey = `${normalizedCity}:${lang}`;
+
+  // Check cache first (production only — mock-fetch calls skip cache)
+  if (useCache) {
+    const cached = aqCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  // Geocode (also cached for production)
+  let location;
+  if (useCache) {
+    location = geoCache.get(normalizedCity);
+  }
+  if (!location) {
+    location = await geocodeLocation(city, {
+      geocodeUrl,
+      fetchImpl,
+      language: lang,
+    });
+    if (location && useCache) geoCache.set(normalizedCity, location);
+  }
+
   if (!location) {
     return { source: 'fallback', note: 'Could not resolve location', aqi: 0 };
   }
@@ -152,7 +177,8 @@ export async function fetchAirQualityByCity(city, options = {}) {
     airQualityUrl,
     fetchImpl,
   });
-  return {
+
+  const result = {
     ...airQuality,
     location,
     dataSource: airQuality.source,
@@ -160,4 +186,13 @@ export async function fetchAirQualityByCity(city, options = {}) {
     note: location.source === 'fallback' ? location.note : airQuality.note,
     source: location.source === 'fallback' ? 'fallback' : airQuality.source,
   };
+
+  if (useCache) aqCache.set(cacheKey, result);
+  return result;
+}
+
+/** Clear both caches (useful for tests or manual reset). */
+export function clearCaches() {
+  geoCache.clear();
+  aqCache.clear();
 }

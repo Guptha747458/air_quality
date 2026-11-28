@@ -120,7 +120,7 @@ test('buildSurrogateFeatures with outdoor work', () => {
 
 test('buildSurrogateWeights returns expected keys', () => {
   const w = buildSurrogateWeights();
-  const expected = ['pm25', 'hour', 'wind', 'vulnerability', 'commuteFactor', 'cookingFactor', 'heatingFactor', 'outdoorWork'];
+  const expected = ['pm25', 'hour', 'wind', 'vulnerability', 'commuteFactor', 'cookingFactor', 'heatingFactor', 'outdoorWork', 'pm25_x_vulnerability', 'cooking_x_heating'];
   assert.deepStrictEqual(Object.keys(w).sort(), expected.sort());
 });
 
