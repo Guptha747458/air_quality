@@ -55,7 +55,7 @@ const TRAINING_DATA = [
  * @param {number[]}   y - n×1 target vector
  * @returns {number[]}   - p×1 weight vector
  */
-function olsFit(X, y) {
+function olsFit(X, y, ridgeLambda = 1e-3) {
   const n = X.length;
   const p = X[0].length;
 
@@ -70,8 +70,9 @@ function olsFit(X, y) {
       }
     }
   }
-  // Symmetrize
+  // Symmetrize and apply L2 ridge penalty for numerical stability
   for (let j = 0; j < p; j++) {
+    XtX[j][j] += ridgeLambda;
     for (let k = 0; k < j; k++) {
       XtX[j][k] = XtX[k][j];
     }

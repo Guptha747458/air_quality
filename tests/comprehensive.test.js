@@ -433,6 +433,32 @@ test('answerQuestion handles generic questions', () => {
   assert.ok(result.answer.includes('AQI'));
 });
 
+test('answerQuestion handles children playing outside quick-pick', () => {
+  const result = answerQuestion(
+    'Is it safe for children to play outside?',
+    { aqi: 120, location: { city: 'Delhi' } },
+    { children: 1, vulnerableCount: 1 }
+  );
+  assert.match(result.answer, /avoid outdoor exertion|indoors/i);
+});
+
+test('answerQuestion gives AQI-aware ventilation advice', () => {
+  const clean = answerQuestion('Should we open windows for ventilation?', { aqi: 45, location: { city: 'Bengaluru' } }, {});
+  assert.match(clean.answer, /open windows|natural ventilation/i);
+  const dirty = answerQuestion('Should we open windows for ventilation?', { aqi: 180, location: { city: 'Delhi' } }, {});
+  assert.match(dirty.answer, /keep windows closed/i);
+});
+
+test('answerQuestion responds in Hindi when language is hi', () => {
+  const result = answerQuestion(
+    'क्या बच्चों का आज बाहर खेलना सुरक्षित है?',
+    { aqi: 140, location: { city: 'Delhi' } },
+    { language: 'hi', children: 1, vulnerableCount: 1 }
+  );
+  assert.match(result.answer, /AQI 140/);
+  assert.match(result.answer, /घर के अंदर/);
+});
+
 // ================================================================
 //  5. SANITIZE EDGE CASES (11 tests)
 // ================================================================
@@ -577,6 +603,16 @@ test('DELETE method returns 405', async () => {
   assert.strictEqual(res.statusCode, 405);
   const body = JSON.parse(res.body);
   assert.strictEqual(body.error, 'Method not allowed');
+});
+
+test('path traversal attempts are rejected with 404', async () => {
+  for (const maliciousPath of ['/../package.json', '/assets/../../.env', '/assets/%2e%2e/%2e%2e/package.json']) {
+    const req = createMockReq('GET', maliciousPath);
+    const res = createMockRes();
+    routeHandler(req, res);
+    await new Promise(r => setTimeout(r, 50));
+    assert.strictEqual(res.statusCode, 404, `Expected 404 for ${maliciousPath}`);
+  }
 });
 
 // ================================================================

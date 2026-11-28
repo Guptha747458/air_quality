@@ -141,8 +141,28 @@ function estimateAQI(pm25, pm10) {
   return 300;
 }
 
+const COORD_PATTERN = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/;
+const inFlightAq = new Map();
+
+function parseCoordinates(city) {
+  const match = COORD_PATTERN.exec(city || '');
+  if (!match) return null;
+  const latitude = Number(match[1]);
+  const longitude = Number(match[2]);
+  if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+    return null;
+  }
+  return {
+    city: `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`,
+    latitude,
+    longitude,
+    country: null,
+    source: 'coordinates',
+  };
+}
+
 export async function fetchAirQualityByCity(city, options = {}) {
-  const useCache = !options.fetchImpl; // Skip cache when using mock fetch (tests)
+  const useCache = options.useCache ?? !options.fetchImpl; // Skip cache when using mock fetch unless explicitly enabled
   const geocodeUrl = options.geocodeUrl || 'https://geocoding-api.open-meteo.com/v1/search';
   const airQualityUrl = options.airQualityUrl || 'https://air-quality-api.open-meteo.com/v1/air-quality';
   const fetchImpl = options.fetchImpl || fetch;
@@ -150,49 +170,65 @@ export async function fetchAirQualityByCity(city, options = {}) {
   const normalizedCity = city.trim().toLowerCase();
   const cacheKey = `${normalizedCity}:${lang}`;
 
-  // Check cache first (production only — mock-fetch calls skip cache)
   if (useCache) {
     const cached = aqCache.get(cacheKey);
     if (cached) return cached;
+    if (inFlightAq.has(cacheKey)) return inFlightAq.get(cacheKey);
   }
 
-  // Geocode (also cached for production)
-  let location;
-  if (useCache) {
-    location = geoCache.get(normalizedCity);
-  }
-  if (!location) {
-    location = await geocodeLocation(city, {
-      geocodeUrl,
+  const task = (async () => {
+    let location = parseCoordinates(city);
+    if (!location && useCache) {
+      location = geoCache.get(normalizedCity);
+    }
+    if (!location) {
+      location = await geocodeLocation(city, {
+        geocodeUrl,
+        fetchImpl,
+        language: lang,
+      });
+      if (location?.source === 'open-meteo' && useCache) {
+        geoCache.set(normalizedCity, location);
+      }
+    }
+
+    if (!location) {
+      return { source: 'fallback', note: 'Could not resolve location', aqi: 0 };
+    }
+    const airQuality = await fetchAirQuality(location, {
+      airQualityUrl,
       fetchImpl,
-      language: lang,
     });
-    if (location && useCache) geoCache.set(normalizedCity, location);
+
+    const result = {
+      ...airQuality,
+      location,
+      dataSource: airQuality.source,
+      locationSource: location.source,
+      note: location.source === 'fallback' ? location.note : airQuality.note,
+      source: location.source === 'fallback' ? 'fallback' : airQuality.source,
+    };
+
+    if (useCache && airQuality.source === 'open-meteo') {
+      aqCache.set(cacheKey, result);
+    }
+    return result;
+  })();
+
+  if (useCache) {
+    inFlightAq.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      inFlightAq.delete(cacheKey);
+    }
   }
-
-  if (!location) {
-    return { source: 'fallback', note: 'Could not resolve location', aqi: 0 };
-  }
-  const airQuality = await fetchAirQuality(location, {
-    airQualityUrl,
-    fetchImpl,
-  });
-
-  const result = {
-    ...airQuality,
-    location,
-    dataSource: airQuality.source,
-    locationSource: location.source,
-    note: location.source === 'fallback' ? location.note : airQuality.note,
-    source: location.source === 'fallback' ? 'fallback' : airQuality.source,
-  };
-
-  if (useCache) aqCache.set(cacheKey, result);
-  return result;
+  return task;
 }
 
 /** Clear both caches (useful for tests or manual reset). */
 export function clearCaches() {
   geoCache.clear();
   aqCache.clear();
+  inFlightAq.clear();
 }

@@ -152,6 +152,7 @@ test('XAI guarantee: interaction terms preserve Σϕ = ŷ', () => {
 test('XAI guarantee: weights are data-fitted (not all zero)', () => {
   const w = buildSurrogateWeights();
   const values = Object.values(w);
+  assert.ok(values.every((v) => Number.isFinite(v)), 'All fitted weights must be finite');
   const nonZero = values.filter((v) => Math.abs(v) > 1e-6);
   assert.ok(nonZero.length >= 5, `Expected ≥5 non-zero weights, got ${nonZero.length}`);
 });

@@ -146,6 +146,16 @@ const COMMUTE_ADVICE = Object.freeze({
 const PERIOD_HOURS = Object.freeze({ morning: 8, afternoon: 14, evening: 19 });
 const FORECAST_INDICES = Object.freeze({ morning: 6, afternoon: 13, evening: 19 });
 
+function resolveCommuteAdvice(role, profile, aqi) {
+  if (role === 'child') return COMMUTE_ADVICE.child;
+  if (role === 'elder') return COMMUTE_ADVICE.elder;
+  if (profile.outdoorWork) return COMMUTE_ADVICE.outdoor_worker;
+  if (profile.commuteMode === 'walk' || profile.commuteMode === 'cycle') {
+    return aqi > 100 ? COMMUTE_ADVICE.walk_dirty : COMMUTE_ADVICE.walk_clean;
+  }
+  return COMMUTE_ADVICE[profile.commuteMode] || COMMUTE_ADVICE.default;
+}
+
 // ─── Refactored periodPlan ────────────────────────────────────────
 
 /**
@@ -179,18 +189,7 @@ function periodPlan(member, airQuality, profile, period = 'morning') {
   // Look up advice from tables
   const indoorActivity = INDOOR_ADVICE[role][blockedOutdoor ? 'blocked' : 'open'][period];
   const activity = outdoor ? OUTDOOR_ADVICE[role][period] : indoorActivity;
-
-  // Commute advice (role-aware, then mode-aware)
-  let commuteSuggestion;
-  if (role === 'child') commuteSuggestion = COMMUTE_ADVICE.child;
-  else if (role === 'elder') commuteSuggestion = COMMUTE_ADVICE.elder;
-  else if (profile.outdoorWork) commuteSuggestion = COMMUTE_ADVICE.outdoor_worker;
-  else if (profile.commuteMode === 'car') commuteSuggestion = COMMUTE_ADVICE.car;
-  else if (profile.commuteMode === 'walk' || profile.commuteMode === 'cycle')
-    commuteSuggestion = aqi > 100 ? COMMUTE_ADVICE.walk_dirty : COMMUTE_ADVICE.walk_clean;
-  else if (profile.commuteMode === 'two_wheeler') commuteSuggestion = COMMUTE_ADVICE.two_wheeler;
-  else if (profile.commuteMode === 'work_from_home') commuteSuggestion = COMMUTE_ADVICE.work_from_home;
-  else commuteSuggestion = COMMUTE_ADVICE.default;
+  const commuteSuggestion = resolveCommuteAdvice(role, profile, aqi);
 
   // Reason & XAI
   const reason = aqi === null
@@ -264,34 +263,13 @@ export function buildPlan(location, profile, airQuality, config) {
 }
 
 export function makeFallbackPlan(location, profile, airQuality) {
-  const hour = new Date().getHours();
+  const { plan } = buildPlan(location, profile, airQuality);
   const aqi = airQuality?.aqi == null ? null : Number(airQuality.aqi);
   return {
-    location,
+    ...plan,
     summary: `Safety-guided fallback plan for ${location}. ${aqi == null ? 'AQI unavailable.' : `AQI ${aqi}.`}`,
-    members: (profile?.members || []).map((member) => {
-      const memberPeriods = {};
-      for (const period of ['morning', 'afternoon', 'evening']) {
-        const memberPlan = periodPlan(member, airQuality, profile, period);
-        memberPeriods[period] = {
-          ...memberPlan,
-          reason: memberPlan.reason,
-        };
-      }
-      const periods = {
-        ...memberPeriods,
-      };
-      return { id: member.id, label: member.label, vulnerable: member.vulnerable, vulnerabilityScore: member.vulnerabilityScore, periods };
-    }),
-    indoorAirHacks: [
-      'Close windows when outdoor AQI is high to reduce particle infiltration.',
-      'Run a purifier if available to filter airborne particles.',
-      'Avoid incense, candles, and open-flame cooking to limit indoor smoke.',
-    ],
-    sustainableAlternatives: [
-      'Choose shared transport to reduce tailpipe emissions per passenger.',
-      'Replace wood or charcoal cooking with electric cooking where practical to avoid on-site combustion smoke.',
-    ],
+    indoorAirHacks: plan.indoorAirHacks.slice(0, 3),
+    sustainableAlternatives: plan.sustainableAlternatives.slice(0, 2),
   };
 }
 
@@ -426,18 +404,64 @@ export async function generatePlan(location, profile, airQuality, config) {
 export function answerQuestion(question, airQuality, profile) {
   const q = sanitizeQuestion(question || '');
   const lower = q.toLowerCase();
-  const location = airQuality?.location?.city ?? 'your location';
+  const lang = profile?.language === 'hi' ? 'hi' : 'en';
+  const location = airQuality?.location?.city ?? (lang === 'hi' ? 'आपके क्षेत्र' : 'your location');
   const aqi = airQuality?.aqi ?? null;
+  const aqiText = aqi == null ? (lang === 'hi' ? 'अनुपलब्ध' : 'unavailable') : String(aqi);
+  const blocked = aqi == null || aqi > SAFETY_RULES.outdoorBlockAqi || ((profile?.vulnerableCount > 0 || profile?.children > 0) && aqi > SAFETY_RULES.vulnerableOutdoorBlockAqi);
+
   let answer;
-  if (/diagnos|dosing|dose|medicine|medication|prescri/.test(lower)) {
-    answer = `I cannot diagnose or give medicine dosing. For symptoms in ${location}, contact a local clinician or emergency service. Live AQI is ${aqi == null ? 'unavailable' : aqi}; stay indoors if AQI exceeds 150.`;
-  } else if (/outdoor|exercise|walk|jog|run/.test(lower)) {
-    const blocked = aqi == null || aqi > 150 || (profile?.vulnerableCount > 0 && aqi > 100);
-    answer = blocked
-      ? `At AQI ${aqi == null ? 'unavailable' : aqi} in ${location}, avoid outdoor exertion. For vulnerable household members, move the activity indoors.`
-      : `At AQI ${aqi} in ${location}, keep outdoor activity light, avoid high-traffic roads, and stop if symptoms occur.`;
+  if (/diagnos|dosing|dose|medicine|medication|prescri|दवा|इलाज|खुराक/.test(lower)) {
+    answer = lang === 'hi'
+      ? `मैं चिकित्सा निदान या दवा की खुराक नहीं बता सकता। ${location} में लक्षणों के लिए स्थानीय डॉक्टर या आपातकालीन सेवा से संपर्क करें। लाइव AQI ${aqiText} है; AQI 150 से अधिक होने पर घर के अंदर रहें।`
+      : `I cannot diagnose or give medicine dosing. For symptoms in ${location}, contact a local clinician or emergency service. Live AQI is ${aqiText}; stay indoors if AQI exceeds 150.`;
+  } else if (/outdoor|outside|play|exercise|walk|jog|run|बाहर|खेल|दौड़|व्यायाम/.test(lower)) {
+    if (lang === 'hi') {
+      answer = blocked
+        ? `${location} में AQI ${aqiText} पर बाहर व्यायाम या खेल से बचें। बच्चों और संवेदनशील सदस्यों के लिए गतिविधि घर के अंदर रखें।`
+        : `${location} में AQI ${aqiText} पर बाहर की गतिविधि हल्की रखें, मुख्य सड़कों से दूर रहें और लक्षण दिखने पर तुरंत रुकें।`;
+    } else {
+      answer = blocked
+        ? `At AQI ${aqiText} in ${location}, avoid outdoor exertion. For children and vulnerable household members, move the activity indoors.`
+        : `At AQI ${aqiText} in ${location}, keep outdoor activity light, avoid high-traffic roads, and stop if symptoms occur.`;
+    }
+  } else if (/window|ventilat|open|airing|खिड़की|खिड़कियाँ|वेंटिलेशन|ताज़ी हवा/.test(lower)) {
+    const canVentilate = aqi !== null && aqi <= SAFETY_RULES.vulnerableOutdoorBlockAqi;
+    if (lang === 'hi') {
+      answer = canVentilate
+        ? `${location} में AQI ${aqiText} है, जो वेंटिलेशन के लिए सुरक्षित है। आप कम ट्रैफ़िक के समय थोड़ी देर के लिए खिड़कियाँ खोल सकते हैं।`
+        : `${location} में AQI ${aqiText} पर खिड़कियाँ बंद रखें और यदि उपलब्ध हो तो HEPA एयर प्यूरीफायर चलाएं।`;
+    } else {
+      answer = canVentilate
+        ? `At AQI ${aqiText} in ${location}, outdoor air is clean enough to briefly open windows for natural ventilation away from peak traffic.`
+        : `At AQI ${aqiText} in ${location}, keep windows closed and use indoor air filtration if available until AQI drops below 100.`;
+    }
   } else {
-    answer = `At AQI ${aqi == null ? 'unavailable' : aqi} in ${location}, keep windows closed above 100, use a fitted filter or purifier if available, and avoid incense or open-flame cooking.`;
+    answer = lang === 'hi'
+      ? `${location} में AQI ${aqiText} है। AQI 100 से ऊपर होने पर खिड़कियाँ बंद रखें, एयर प्यूरीफायर का उपयोग करें और घर में धूप-अगरबत्ती या खुले चूल्हे के धुएं से बचें।`
+      : `At AQI ${aqiText} in ${location}, keep windows closed above 100, use a fitted filter or purifier if available, and avoid incense or open-flame cooking.`;
   }
   return { answer, source: 'surrogate', airQuality };
+}
+
+export async function answerQuestionWithLlm(question, airQuality, profile, config) {
+  const q = sanitizeQuestion(question || '');
+  // Always enforce medical safety guard locally before any LLM call
+  if (/diagnos|dosing|dose|medicine|medication|prescri|दवा|इलाज|खुराक/i.test(q)) {
+    return answerQuestion(q, airQuality, profile);
+  }
+  if (!geminiEnabled(config)) {
+    return answerQuestion(q, airQuality, profile);
+  }
+  try {
+    const lang = profile?.language === 'hi' ? 'Hindi' : 'English';
+    const prompt = `Answer this air-quality question in ${lang} in 2-3 concise sentences. Question: "${q}". Live air quality: ${JSON.stringify({ aqi: airQuality?.aqi, pm25: airQuality?.pm25, city: airQuality?.location?.city })}. Household: ${JSON.stringify({ children: profile?.children, elderly: profile?.elderly, vulnerableCount: profile?.vulnerableCount })}. Never give medical diagnoses or dosing. Never recommend outdoor exertion when AQI > 150 or > 100 for vulnerable members. Return JSON: {"answer": "..."}.`;
+    const parsed = await callGemini(config, 'Return JSON only with an "answer" string.', prompt);
+    if (typeof parsed?.answer === 'string' && parsed.answer.trim().length > 0) {
+      return { answer: parsed.answer.trim(), source: 'llm', airQuality };
+    }
+  } catch {
+    // Fall back to deterministic safety-aware responder
+  }
+  return answerQuestion(q, airQuality, profile);
 }

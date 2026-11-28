@@ -115,7 +115,7 @@ export function getBestOutdoorWindow(forecast, lang = 'en') {
   const parseTime = (isoTime, offsetHours) => {
     if (!isoTime) return `+${offsetHours}h`;
     const d = new Date(isoTime);
-    if (isNaN(d.getTime())) return `+${offsetHours}h`;
+    if (Number.isNaN(d.getTime())) return `+${offsetHours}h`;
     const hrs = d.getHours();
     const ampm = hrs >= 12 ? 'PM' : 'AM';
     const formatted = hrs % 12 || 12;

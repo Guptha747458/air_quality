@@ -65,6 +65,7 @@ function QuickAnswersComponent({
             type="button"
             className="qa-pill"
             key={prompt}
+            disabled={loading}
             onClick={() => {
               setQuestion(prompt);
               handleSend(prompt);

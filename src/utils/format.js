@@ -12,7 +12,7 @@ export function formatHour(isoTime, index = 0) {
   }
   try {
     const d = new Date(isoTime);
-    if (isNaN(d.getTime())) return `+${index}h`;
+    if (Number.isNaN(d.getTime())) return `+${index}h`;
     const hrs = d.getHours();
     const ampm = hrs >= 12 ? 'PM' : 'AM';
     const formatted = hrs % 12 || 12;
@@ -35,7 +35,7 @@ export function capitalize(str = '') {
 
 export function sanitizeInputNumber(rawValue, maximum, minimum = 0) {
   const cleanStr = String(rawValue).replace(/^0+(?=\d)/, '');
-  const parsed = parseInt(cleanStr, 10);
+  const parsed = Number.parseInt(cleanStr, 10);
   if (!Number.isFinite(parsed)) return minimum;
   return Math.max(minimum, Math.min(maximum, parsed));
 }

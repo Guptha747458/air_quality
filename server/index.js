@@ -2,7 +2,7 @@ import { createServer } from 'http';
 import { parse as parseUrl } from 'url';
 import { sanitizeLocation, sanitizeProfile, sanitizeQuestion } from './services/sanitize.js';
 import { fetchAirQualityByCity } from './services/geocoding.js';
-import { generatePlan, answerQuestion } from './services/planner.js';
+import { generatePlan, answerQuestionWithLlm } from './services/planner.js';
 import { GEMINI } from './services/config.js';
 import fs from 'fs';
 import path from 'path';
@@ -59,6 +59,59 @@ function readBody(req, maxBytes = 102400) {
   });
 }
 
+function runAsyncRoute(response, handler) {
+  Promise.resolve()
+    .then(handler)
+    .catch((error) => {
+      if (!response.headersSent) {
+        respondJson(response, 400, { error: error?.message || 'Request failed' });
+      }
+    });
+}
+
+function serveStaticAsset(pathname, response) {
+  const staticRoot = path.resolve(process.cwd(), 'public', 'react-build');
+  if (pathname === '/') {
+    const indexPath = path.join(staticRoot, 'index.html');
+    if (!fs.existsSync(indexPath)) return respondJson(response, 404, { error: 'Not found' });
+    const content = fs.readFileSync(indexPath);
+    response.writeHead(200, { 'Content-Type': 'text/html' });
+    response.end(content);
+    return;
+  }
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return respondJson(response, 404, { error: 'Not found' });
+  }
+
+  if (decoded.includes('\0') || decoded.includes('\\') || /(^|\/)\.\.(\/|$)/.test(decoded)) {
+    return respondJson(response, 404, { error: 'Not found' });
+  }
+
+  const relPath = decoded.replace(/^\/+/, '');
+  const candidate = path.resolve(staticRoot, relPath);
+  if (!candidate.startsWith(staticRoot + path.sep)) {
+    return respondJson(response, 404, { error: 'Not found' });
+  }
+
+  try {
+    const realRoot = fs.realpathSync(staticRoot);
+    const realTarget = fs.realpathSync(candidate);
+    if (!realTarget.startsWith(realRoot + path.sep) || !fs.statSync(realTarget).isFile()) {
+      return respondJson(response, 404, { error: 'Not found' });
+    }
+    const content = fs.readFileSync(realTarget);
+    const ext = path.extname(realTarget).toLowerCase();
+    response.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    response.end(content);
+  } catch {
+    return respondJson(response, 404, { error: 'Not found' });
+  }
+}
+
 function routeHandler(request, response) {
   const { pathname, query } = parseUrl(request.url, true);
   const method = request.method.toUpperCase();
@@ -87,64 +140,40 @@ function routeHandler(request, response) {
   }
 
   if ((pathname === '/api/plan' || pathname === '/plan') && ['GET', 'POST'].includes(method)) {
-    (async () => {
-      try {
-        const payload = await getRequestPayload();
-        let rawHousehold = payload.household || {};
-        if (typeof rawHousehold === 'string') rawHousehold = JSON.parse(rawHousehold);
-        const location = sanitizeLocation(payload.location || '');
-        const profile = sanitizeProfile(rawHousehold);
-        const airQuality = await fetchAirQualityByCity(location, { language: profile.language });
-        const result = await generatePlan(location, profile, airQuality, GEMINI);
-        return respondJson(response, 200, {
-          ...result,
-          fallback: result.source === 'fallback' || result.geminiDisabled,
-          safetyThresholds: result.safetyThresholds,
-        });
-      } catch (error) {
-        return respondJson(response, 400, { error: error.message });
-      }
-    })();
+    runAsyncRoute(response, async () => {
+      const payload = await getRequestPayload();
+      let rawHousehold = payload.household || {};
+      if (typeof rawHousehold === 'string') rawHousehold = JSON.parse(rawHousehold);
+      const location = sanitizeLocation(payload.location || '');
+      const profile = sanitizeProfile(rawHousehold);
+      const airQuality = await fetchAirQualityByCity(location, { language: profile.language });
+      const result = await generatePlan(location, profile, airQuality, GEMINI);
+      return respondJson(response, 200, {
+        ...result,
+        fallback: result.source === 'fallback' || result.geminiDisabled,
+        safetyThresholds: result.safetyThresholds,
+      });
+    });
     return;
   }
 
   if ((pathname === '/api/qa' || pathname === '/qa') && ['GET', 'POST'].includes(method)) {
-    (async () => {
-      try {
-        const payload = await getRequestPayload();
-        let rawHousehold = payload.household || {};
-        if (typeof rawHousehold === 'string') rawHousehold = JSON.parse(rawHousehold);
-        const location = sanitizeLocation(payload.location || '');
-        const profile = sanitizeProfile(rawHousehold);
-        const question = sanitizeQuestion(payload.question || '');
-        const airQuality = await fetchAirQualityByCity(location, { language: profile.language });
-        const answer = answerQuestion(question, airQuality, profile);
-        return respondJson(response, 200, answer);
-      } catch (error) {
-        return respondJson(response, 400, { error: error.message });
-      }
-    })();
+    runAsyncRoute(response, async () => {
+      const payload = await getRequestPayload();
+      let rawHousehold = payload.household || {};
+      if (typeof rawHousehold === 'string') rawHousehold = JSON.parse(rawHousehold);
+      const location = sanitizeLocation(payload.location || '');
+      const profile = sanitizeProfile(rawHousehold);
+      const question = sanitizeQuestion(payload.question || '');
+      const airQuality = await fetchAirQualityByCity(location, { language: profile.language });
+      const answer = await answerQuestionWithLlm(question, airQuality, profile, GEMINI);
+      return respondJson(response, 200, answer);
+    });
     return;
   }
 
-  const publicFile = pathname === '/'
-    ? 'public/react-build/index.html'
-    : pathname.startsWith('/assets/')
-      ? `public/react-build${pathname}`
-      : pathname.replace(/^\//, '');
-  const resolved = path.resolve(process.cwd(), publicFile);
-  const publicRoot = path.resolve(process.cwd(), 'public');
-  if (pathname === '/' || (resolved.startsWith(publicRoot + path.sep) && fs.existsSync(resolved))) {
-    try {
-      if (!fs.statSync(resolved).isFile()) throw new Error('Not found');
-      const content = fs.readFileSync(resolved);
-      const ext = path.extname(resolved).toLowerCase();
-      response.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-      response.end(content);
-      return;
-    } catch (error) {
-      return respondJson(response, 404, { error: 'Not found' });
-    }
+  if (pathname === '/' || pathname.startsWith('/assets/')) {
+    return serveStaticAsset(pathname, response);
   }
 
   respondJson(response, 404, { error: 'Not found' });

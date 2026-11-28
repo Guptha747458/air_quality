@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Icon } from './components/Icon.jsx';
 import { AirQualityCard } from './components/AirQualityCard.jsx';
 import { HouseholdSummary } from './components/HouseholdSummary.jsx';
@@ -12,6 +12,7 @@ import { ExpandableDetails } from './components/ExpandableDetails.jsx';
 import { getAqiDetails } from './utils/aqi.js';
 import { sanitizeInputNumber } from './utils/format.js';
 import { DICT, POPULAR_CITIES } from './utils/translations.js';
+import { useAirQualityPlan } from './hooks/useAirQualityPlan.js';
 
 const initialProfile = Object.freeze({
   location: '',
@@ -27,17 +28,6 @@ const initialProfile = Object.freeze({
   language: 'en',
 });
 
-async function postJson(path, payload) {
-  const response = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'Request failed');
-  return data;
-}
-
 const Field = React.memo(function Field({ id, name, label, children, wide }) {
   const control = React.isValidElement(children)
     ? React.cloneElement(children, { id, name })
@@ -52,13 +42,7 @@ const Field = React.memo(function Field({ id, name, label, children, wide }) {
 
 export default function App() {
   const [profile, setProfile] = useState(initialProfile);
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [answer, setAnswer] = useState('');
-  const [qaLoading, setQaLoading] = useState(false);
   const [theme, setTheme] = useState('light');
-  const requestSequence = useRef(0);
 
   const t = useMemo(() => DICT[profile.language] || DICT.en, [profile.language]);
 
@@ -77,6 +61,17 @@ export default function App() {
   const setField = useCallback((key, value) => {
     setProfile((current) => ({ ...current, [key]: value }));
   }, []);
+
+  const {
+    data,
+    loading,
+    error,
+    answer,
+    qaLoading,
+    generate,
+    ask,
+    handleGeoLocation,
+  } = useAirQualityPlan(profile, setField);
 
   const setCount = useCallback((key, rawValue, maximum, minimum = 0) => {
     const safeValue = sanitizeInputNumber(rawValue, maximum, minimum);
@@ -108,80 +103,6 @@ export default function App() {
   const aq = data?.airQuality;
   const aqiDetails = useMemo(() => getAqiDetails(aq?.aqi, profile.language), [aq?.aqi, profile.language]);
   const aqiDisplay = aq?.aqi == null ? (loading ? '…' : t.no_reading) : `${aq.aqi}`;
-
-  const generate = useCallback(async () => {
-    if (!profile.location.trim()) return;
-    const requestId = ++requestSequence.current;
-    setLoading(true);
-    setError('');
-    try {
-      const result = await postJson('/api/plan', {
-        location: profile.location,
-        household: profile,
-      });
-      if (requestId === requestSequence.current) {
-        setData(result);
-      }
-    } catch (cause) {
-      if (requestId === requestSequence.current) setError(cause.message);
-    } finally {
-      if (requestId === requestSequence.current) setLoading(false);
-    }
-  }, [profile]);
-
-  const ask = useCallback(async (queryText) => {
-    const query = (queryText || '').trim();
-    if (!query || qaLoading) return;
-    setQaLoading(true);
-    setAnswer('');
-    try {
-      const result = await postJson('/api/qa', {
-        location: profile.location,
-        household: profile,
-        question: query,
-      });
-      setAnswer(result.answer);
-    } catch (cause) {
-      setAnswer(cause.message);
-    } finally {
-      setQaLoading(false);
-    }
-  }, [profile, qaLoading]);
-
-  const handleGeoLocation = useCallback(() => {
-    if (!navigator.geolocation) {
-      setError('Geolocation is not supported by your browser.');
-      return;
-    }
-    setLoading(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          const lat = pos.coords.latitude.toFixed(4);
-          const lon = pos.coords.longitude.toFixed(4);
-          const locStr = `${lat}, ${lon}`;
-          setField('location', locStr);
-          const requestId = ++requestSequence.current;
-          const result = await postJson('/api/plan', {
-            location: locStr,
-            household: { ...profile, location: locStr },
-          });
-          if (requestId === requestSequence.current) {
-            setData(result);
-          }
-        } catch (err) {
-          setError(err.message);
-        } finally {
-          setLoading(false);
-        }
-      },
-      () => {
-        setLoading(false);
-        setError('Location access was denied. Please select or type your city.');
-      },
-      { timeout: 8000 }
-    );
-  }, [profile, setField]);
 
   return (
     <main>
